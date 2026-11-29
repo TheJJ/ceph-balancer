@@ -3967,6 +3967,10 @@ class PGMappings:
         """
         for pgid, upmaps in self.get_upmaps(all_pgs).items():
             if upmaps:
+                if upmaps == self._get_cluster_upmaps(pgid):
+                    # e.g. a shard was moved and moved back: nothing to change.
+                    continue
+
                 upmap_str = " ".join([f"{osd_from} {osd_to}" for (osd_from, osd_to) in upmaps.items()])
                 yield f"ceph osd pg-upmap-items {pgid} {upmap_str}"
             else:

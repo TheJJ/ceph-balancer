@@ -33,6 +33,13 @@ from pprint import pformat, pprint
 from typing import Optional, Dict, List, Tuple, Any, Iterator, Union
 
 
+def fraction_below_one(text):
+    value = float(text)
+    if not 0.0 <= value < 1.0:
+        raise argparse.ArgumentTypeError(f"{text!r} is not at least 0 and below 1")
+    return value
+
+
 def parse_args():
     cli = argparse.ArgumentParser()
 
@@ -203,6 +210,10 @@ def parse_args():
                           help=("make sure the target device does not become the pool's size limit after a move"))
     balancep.add_argument('--ensure-optimal-moves', action='store_true',
                           help='make sure that only movements which win full shardsizes are done')
+    balancep.add_argument('--min-variance-decrease', type=fraction_below_one, default=0.0,
+                          help=("with --ensure-variance-decrease: skip a move unless it lowers the variance by at least "
+                                "this fraction of its current value (0.001 = 0.1%%). Moves that gain less are within the "
+                                "noise of the usage estimates. default: %(default)s"))
     balancep.add_argument('--ensure-variance-decrease', action='store_true',
                           help='make sure that only movements which decrease the fill rate variance are performed')
     balancep.add_argument('--max-move-attempts', type=int, default=2,
@@ -4988,7 +4999,7 @@ def balance(args, cluster):
                     # check if the variance is decreasing
                     new_variance = try_pg_move.get_placement_variance(osd_from, osd_to)
 
-                    if args.ensure_variance_decrease and new_variance >= variance_before:
+                    if args.ensure_variance_decrease and new_variance >= variance_before * (1.0 - args.min_variance_decrease):
                         # even if the variance increases, we ensure we do progress by the
                         # guaranteed usage rate decline (or limiting device elimination)
                         logging.debug(f" BAD => variance not decreasing: {new_variance:.6f} not < {variance_before:.6f}")

@@ -3176,7 +3176,7 @@ class PGMoveChecker:
         """
 
         simulate_move = False
-        if osd_from and osd_to:
+        if osd_from is not None and osd_to is not None:
             simulate_move = True
             pg_shardsize = self.cluster.get_pg_shardsize(self.pg)
 

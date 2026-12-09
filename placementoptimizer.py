@@ -1823,6 +1823,9 @@ class ClusterState:
         # map pgid -> {from: to, ...}
         self.upmap_items = dict()
 
+        # pgids with a full pg_upmap, which replaces the whole crush result
+        self.pinned_pgs = set()
+
         # map pg -> osds involved
         self.pg_osds_up = defaultdict(set)
         self.pg_osds_acting = defaultdict(set)
@@ -1994,6 +1997,11 @@ class ClusterState:
             remaps = remaps_merge(remaps)
 
             self.upmap_items[upmap_item["pgid"]] = remaps
+
+        # ceph drops an upmap item whose source osd is not in the pg's raw crush
+        # result. for a pg with a full pg_upmap, the up set doesn't tell which
+        # osds those are, so no moves are generated for such pgs.
+        self.pinned_pgs = {entry["pgid"] for entry in self.state["osd_dump"].get("pg_upmap", [])}
 
         # map osd -> pgs on it
         osd_mappings = defaultdict(
@@ -4266,6 +4274,9 @@ class PGCandidates:
             if pool_candidates and pg_pool not in pool_candidates:
                 continue
 
+            if pgid in self.cluster.pinned_pgs:
+                continue
+
             self.pg_candidates.append(pgid)
 
             self.pg_properties[pgid] = PGShardProps(
@@ -4684,6 +4695,9 @@ def list_highlight(osdlist, changepos, colorcode):
 
 
 def balance(args, cluster):
+    if cluster.pinned_pgs:
+        logging.warning("%d PG(s) have a full pg_upmap; balance will not move them", len(cluster.pinned_pgs))
+
     logging.info("running pg balancer")
 
     # this is basically my approach to OSDMap::calc_pg_upmaps

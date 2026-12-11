@@ -8,6 +8,8 @@ GPLv3 or later
 """
 
 import argparse
+import tempfile
+import os
 import binascii
 import datetime
 import itertools
@@ -364,6 +366,77 @@ def jsoncall(cmd, swallow_stderr=False):
     return json.loads(rawdata)
 
 
+def gather_upmap_pg_mappings(ceph_command, osd_dump):
+    """
+    return {pgid: [raw, up]} for all pgs that have upmaps: the plain crush result,
+    and the up set with the upmaps applied, both from the osdmap of the dumped epoch.
+    the osd dump doesn't contain these, and the up set of the pg dump can lag behind
+    upmap changes, so ask osdmaptool. returns {} if that isn't possible.
+    """
+
+    pgids = {entry["pgid"] for key in ("pg_upmap", "pg_upmap_items") for entry in osd_dump.get(key, [])}
+    if not pgids:
+        return {}
+
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mapfile = os.path.join(tmpdir, "osdmap")
+            subprocess.check_output(f"{ceph_command} osd getmap {osd_dump['epoch']} -o".split() + [mapfile],
+                                    stderr=subprocess.DEVNULL)
+            output = subprocess.check_output(["osdmaptool", mapfile, "--test-map-pgs-dump-all"],
+                                             stderr=subprocess.DEVNULL).decode()
+
+        ret = dict()
+        line_re = re.compile(r"^(\d+\.[0-9a-f]+) raw \(\[([0-9,]*)\], p-?\d+\) up \(\[([0-9,]*)\]", re.MULTILINE)
+        for pgid, raw, up in line_re.findall(output):
+            if pgid in pgids:
+                ret[pgid] = [[int(osdid) for osdid in osds.split(",") if osds] for osds in (raw, up)]
+
+        if pgids - ret.keys():
+            raise ValueError(f"no mapping in osdmaptool output for {len(pgids - ret.keys())} PG(s)")
+        return ret
+
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        logging.warning("couldn't get raw crush mappings of upmapped PGs: %s", exc)
+        return {}
+
+
+def apply_upmap_items(osds, items):
+    """
+    apply upmap items to <osds> in order, like ceph does: an item does nothing if its
+    target is already used or its source isn't there.
+    return (resulting osds, items that did something)
+    """
+
+    result = list(osds)
+    effective = []
+    for osd_from, osd_to in items:
+        if osd_to not in result and osd_from in result:
+            result[result.index(osd_from)] = osd_to
+            effective.append((osd_from, osd_to))
+
+    return result, effective
+
+
+def pinned_upmaps(pin, raw, items):
+    """
+    for a pg with a full pg_upmap: return (effective upmap items, osds in the up
+    set that can't be moved away from).
+
+    ceph applies the upmap items on top of the full mapping, but then drops
+    every item whose source isn't in the raw crush result. so a shard can only
+    be moved with an item if the osd it replaces (before any item) is in both.
+    if that removes all items, ceph removes the full mapping too.
+    """
+
+    up, effective = apply_upmap_items(pin, items)
+    origin = {osdid: osdid for osdid in pin}
+    for osd_from, osd_to in effective:
+        origin[osd_to] = origin.pop(osd_from)
+
+    return effective, {osdid for osdid in up if origin[osdid] not in raw}
+
+
 def pformatsize(size_bytes, commaplaces=1):
     prefixes = ((1, 'K'), (2, 'M'), (3, 'G'), (4, 'T'), (5, 'P'), (6, 'E'), (7, 'Z'))
     for exp, name in prefixes:
@@ -683,86 +756,70 @@ def moves_from_up_acting(up_osds: List[int],
     return moves
 
 
-def remaps_merge(target_remaps: Dict[int, int],
-                 merge_remaps: Optional[Dict[int, int]] = None,
-                 in_place: bool = False):
+def remaps_merge(remaps: Dict[int, int],
+                 moves: List[Tuple[int, int]]) -> Dict[int, int]:
     """
-    remove cycles and transitive remaps from a remap dict.
-    modifies 'target_remaps'!
-    if merge_remaps is given, merge those remaps onto the `target_remaps` dict.
+    apply shard moves to upmap items {osd_from: osd_to, ...} and return the new items.
+    moving the shard an item placed changes that item's target,
+    any other move is added as a new item.
 
-    >>> remaps_merge({})
+    ceph applies items in order, and skips an item whose target is still in use.
+    so an item that moves a shard to another item's source comes after that item.
+    on an erasure-coded pg, the order decides which shard ends up where.
+
+    >>> remaps_merge({}, [])
     {}
-    >>> remaps_merge({1: 2, 3: 4})
+    >>> remaps_merge({}, [(1, 2), (3, 4)])
     {1: 2, 3: 4}
-    >>> remaps_merge({1: 2, 2: 3})
+    >>> remaps_merge({}, [(1, 2), (2, 3)])
     {1: 3}
-    >>> remaps_merge({1: 2}, {2: 3})
+    >>> remaps_merge({1: 2}, [(2, 3)])
     {1: 3}
-    >>> remaps_merge({1: 2, 2: 1})
+    >>> remaps_merge({}, [(1, 2), (2, 1)])
     {}
-    >>> remaps_merge({1: 2, 2: 3, 3: 4})
+    >>> remaps_merge({}, [(1, 2), (2, 3), (3, 4)])
     {1: 4}
-    >>> remaps_merge({1: 2, 2: 3}, {3: 4})
-    {1: 4}
-    >>> remaps_merge({216: 205, 360: 294}, {294: 216})
-    {360: 205}
-    >>> remaps_merge({1: 2, 2: 3}, {1: 4})
-    {1: 4}
-    >>> remaps_merge({1: 2, 2: 3}, {1: 4, 4: 5})
-    {1: 5}
+
+    osd.5's shard goes to osd.27 first, then osd.24's shard to the now free osd.5.
+    as one item 24->27, ceph would put osd.27 in osd.24's place instead.
+    >>> remaps_merge({}, [(5, 27), (24, 5)])
+    {5: 27, 24: 5}
+    >>> remaps_merge({5: 27, 24: 5}, [(5, 7)])
+    {5: 27, 24: 7}
+    >>> remaps_merge({216: 205, 360: 294}, [(294, 216)])
+    {216: 205, 360: 216}
+    >>> remaps_merge({}, [(3, 6), (0, 4), (6, 0)])
+    {0: 4, 3: 0}
+    >>> remaps_merge({}, [(1, 3), (2, 1), (3, 2)])
+    {}
     """
 
-    if in_place:
-        destination = target_remaps
-    else:
-        destination = target_remaps.copy()
+    merged = dict(remaps)
+    for osd_from, osd_to in moves:
+        source = next((src for src, dst in merged.items() if dst == osd_from), osd_from)
+        if source == osd_to:
+            del merged[source]
+        else:
+            merged[source] = osd_to
 
-    def merge_chains(remaps):
-        for osd_from, osd_to in remaps.copy().items():
-            while True:
-                # given (a, b) is there (b, c)?
-                next_to = remaps.get(osd_to)
-                if next_to is not None:
-                    if osd_from == next_to:
-                        # symmetric: it's (a, b), (b, a)
-                        del remaps[osd_to]
-                        if merge_remaps is None:
-                            # in-place operation
-                            del remaps[next_to]
-                    else:
-                        # transitive: it's (a, b), (b, c) so we set (a, c) and remove (b, c)
-                        remaps[osd_from] = next_to
-                        del remaps[osd_to]
-                    # follow the remap-chain
-                    osd_to = next_to
-                else:
-                    break
+    result = dict()
 
-    merge_chains(destination)
+    def place(source, chain):
+        if source in result:
+            return True
+        if source in chain:
+            # a cycle swaps shards between osds of the pg: ceph skips each of its items.
+            return False
+        target = merged[source]
+        if target in merged and not place(target, chain + (source,)):
+            return False
+        result[source] = target
+        return True
 
-    if merge_remaps is not None:
-        destination.update(merge_remaps)
-        merge_chains(destination)
+    for source in merged:
+        place(source, ())
 
-    if False:
-        # TODO: remove once confident enough the above is correct :)
-        for new_from, new_to in destination.items():
-            if new_from == new_to:
-                raise RuntimeError(f"somewhere something went wrong: "
-                                f"we map from osd.{new_from} to osd.{new_to} in "
-                                f"{destination}")
-            while True:
-                next_to = destination.get(new_to)
-                if next_to is not None:
-                    raise RuntimeError(f"something went wrong: "
-                                    f"there's still transitive remaps left for {new_to}: "
-                                    f"{destination}")
-                else:
-                    break
-
-
-    return destination
+    return result
 
 
 def pool_from_pg(pg):
@@ -895,6 +952,8 @@ class ClusterState:
                 osd_metadata=jsoncall(f"{self._ceph_command} osd metadata --format json".split()),
                 crush_class_osds=dict(),
             )
+
+            self.state["upmap_pg_mappings"] = gather_upmap_pg_mappings(self._ceph_command, self.state["osd_dump"])
 
             crush_classes = jsoncall(f"{self._ceph_command} osd crush class ls --format json".split())
             for crush_class in crush_classes:
@@ -1859,8 +1918,14 @@ class ClusterState:
         # map pgid -> {from: to, ...}
         self.upmap_items = dict()
 
-        # pgids with a full pg_upmap, which replaces the whole crush result
+        # pgid -> osds that no upmap item can move this pg away from
+        self.upmap_blocked = dict()
+
+        # pgids with a full pg_upmap (which replaces the whole crush result)
         self.pinned_pgs = set()
+
+        # osds that are out, ceph rejects upmaps targeting them
+        self.out_osds = set()
 
         # map pg -> osds involved
         self.pg_osds_up = defaultdict(set)
@@ -2015,11 +2080,53 @@ class ClusterState:
 
         # adjustments to the crush mappings
         # these are already applied in the pg->osd mapping infos via up/acting.
-        for upmap_item in self.state["osd_dump"]["pg_upmap_items"]:
+        self.out_osds = {osd["osd"] for osd in self.state["osd_dump"]["osds"] if osd["weight"] == 0}
+        pins = {entry["pgid"]: entry["osds"] for entry in self.state["osd_dump"].get("pg_upmap", [])}
+        upmap_items = {entry["pgid"]: [(remap["from"], remap["to"]) for remap in entry["mappings"]]
+                       for entry in self.state["osd_dump"]["pg_upmap_items"]}
+        up_sets = {entry["pgid"]: entry["up"] for entry in self.state["pg_dump"]["pg_map"]["pg_stats"]}
+        mappings_known = self.state.get("upmap_pg_mappings", {})
+        self.pinned_pgs = set(pins)
+
+        for pgid in pins.keys() | upmap_items.keys():
+            if pgid not in up_sets:
+                continue
+
+            items = upmap_items.get(pgid, [])
+            pin = pins.get(pgid)
+            raw, map_up = mappings_known.get(pgid, (None, None))
+            # all osds an upmap item could move this pg away from
+            every_osd = set(up_sets[pgid]) | set(pin or ()) | {osdid for item in items for osdid in item}
+            effective = None
+
+            if map_up is not None and map_up != up_sets[pgid]:
+                # the pg dump doesn't show the current mapping yet, so it's no base for moves
+                self.upmap_blocked[pgid] = every_osd
+
+            elif pin is not None and not self.out_osds.isdisjoint(pin):
+                # ceph then ignores the full mapping and the items, but keeps them for later
+                self.upmap_blocked[pgid] = every_osd
+
+            elif pin is not None:
+                if raw is None:
+                    self.upmap_blocked[pgid] = every_osd
+                    effective = apply_upmap_items(pin, items)[1]
+                else:
+                    effective, self.upmap_blocked[pgid] = pinned_upmaps(pin, raw, items)
+
+            elif raw is not None:
+                effective = apply_upmap_items(raw, items)[1]
+
+            if pgid not in upmap_items:
+                continue
+
+            # ceph keeps items which do nothing. they must not be merged with new moves:
+            # with a->b doing nothing, "move b to c" would become a->c, which replaces a.
+            if effective is not None:
+                items = effective
+
             remaps = dict()
-            for remap in upmap_item["mappings"]:
-                osd_from = remap["from"]
-                osd_to = remap["to"]
+            for osd_from, osd_to in items:
                 if osd_from in remaps:
                     # apparently ceph applies the first upmap item only
                     # for the same device.
@@ -2029,15 +2136,13 @@ class ClusterState:
                     continue
                 remaps[osd_from] = osd_to
 
-            # modify remaps to filter out redundant info
-            remaps = remaps_merge(remaps)
+            # an item moving on the shard of an earlier one becomes part of that item
+            remaps = remaps_merge({}, list(remaps.items()))
 
-            self.upmap_items[upmap_item["pgid"]] = remaps
+            self.upmap_items[pgid] = remaps
 
-        # ceph drops an upmap item whose source osd is not in the pg's raw crush
-        # result. for a pg with a full pg_upmap, the up set doesn't tell which
-        # osds those are, so no moves are generated for such pgs.
-        self.pinned_pgs = {entry["pgid"] for entry in self.state["osd_dump"].get("pg_upmap", [])}
+        if (pins or upmap_items) and not mappings_known:
+            logging.warning("no raw crush mappings of upmapped PGs in this cluster state")
 
         # map osd -> pgs on it
         osd_mappings = defaultdict(
@@ -3353,9 +3458,9 @@ class PGMappings:
         # -> creates movements so a cluster would become upmap-free
         self.emit_ignored_upmaps = emit_ignored_upmaps
 
-        # movements we did by apply_remap
-        # pg->{osd_from: osd_to, ...}
-        self._remaps = defaultdict(dict)
+        # movements we did by apply_remap, in order
+        # pg->[(osd_from, osd_to), ...]
+        self._remaps = defaultdict(list)
         # combined version of self._remaps and cluster.upmap_items
         # caches the merged remaps
         self._upmap_items = defaultdict(dict)
@@ -3477,7 +3582,8 @@ class PGMappings:
         move_count = 0
         move_amount = 0
         for pgid, pg_upmaps in self.cluster.upmap_items.items():
-            for osd_from, osd_to in pg_upmaps.items():
+            # ceph applied the items in order, so they're undone last to first.
+            for osd_from, osd_to in reversed(list(pg_upmaps.items())):
                 move_size = self.cluster.get_pg_shardsize(pgid)
                 logging.debug(strlazy(lambda: (f"move pg {pgid} from osd.{osd_to}->osd.{osd_from} "
                                                f"(size {pformatsize(move_size)}) to revert{' and emit' if emit else ''} upmap")))
@@ -3540,7 +3646,8 @@ class PGMappings:
                     pgid = items_rm_match.group(1)
                     reverted = self.reverted_upmaps.get(pgid, {})
 
-                    for osd_from, osd_to in self.cluster.upmap_items.get(pgid, {}).items():
+                    # undo the items last to first, each by moving its shard back to its source.
+                    for osd_from, osd_to in reversed(list(self.cluster.upmap_items.get(pgid, {}).items())):
                         if reverted.get(osd_from) == osd_to:
                             # if we reverted this move already, no need to move again.
                             continue
@@ -3549,7 +3656,7 @@ class PGMappings:
                         # that added more mappings...
                         # TODO: record the upmap-items we saw so far with previous commands,
                         #       so we can revert them here.
-                        moves.append((osd_to, osd_from))
+                        moves.append((osd_from, osd_from))
 
                 else:
                     raise RuntimeError(f'unknown line content {upmap_line}')
@@ -3570,13 +3677,7 @@ class PGMappings:
                         continue
 
                     # when we have a->b and now want to do a->c, we have to do b->c instead.
-                    pg_upmaps = self.get_pg_upmap(pgid)
-                    while True:
-                        prev_remap = pg_upmaps.get(osd_from)
-                        if prev_remap is not None:
-                            osd_from = prev_remap
-                        else:
-                            break
+                    osd_from = self.get_pg_upmap(pgid).get(osd_from, osd_from)
 
                     move_ok, msg = self.apply_remap(pgid, osd_from, osd_to)
                     if move_ok:
@@ -3674,6 +3775,14 @@ class PGMappings:
         this updates the emitted upmap mappings.
         """
 
+        # on a fully mapped pg, ceph drops an item for a blocked shard or to an out osd,
+        # and if no item is left, the full mapping too. undoing one of the pg's items is fine.
+        if self.cluster.upmap_items.get(pgid, {}).get(osd_to) != osd_from:
+            if osd_from in self.cluster.upmap_blocked.get(pgid, ()):
+                return False, f"can't move {pgid} away from osd.{osd_from} with an upmap item"
+            if pgid in self.cluster.pinned_pgs and osd_to in self.cluster.out_osds:
+                return False, f"can't move fully mapped {pgid} to out osd.{osd_to}"
+
         # transfer between osds
         move_ok, msg = self._move_pg(pgid, osd_from, osd_to)
 
@@ -3681,7 +3790,7 @@ class PGMappings:
             logging.debug(strlazy(lambda: f"recording move of pg={pgid} from {osd_from}->{osd_to}"))
 
             # to track, insert a new mapping pair
-            self._remaps[pgid][osd_from] = osd_to
+            self._remaps[pgid].append((osd_from, osd_to))
 
             if self.analyzer is not None:
                 if not revert:
@@ -3991,8 +4100,7 @@ class PGMappings:
         move_sum = 0
         move_count = 0
         for pgid, moves in self._remaps.items():
-            moves = remaps_merge(moves)
-            count = len(moves)
+            count = len(remaps_merge({}, moves))
             move_count += count
             move_sum += count * self.cluster.get_pg_shardsize(pgid)
 
@@ -4026,7 +4134,7 @@ class PGMappings:
         """
         for pgid, upmaps in self.get_upmaps(all_pgs).items():
             if upmaps:
-                if upmaps == self._get_cluster_upmaps(pgid):
+                if list(upmaps.items()) == list(self._get_cluster_upmaps(pgid).items()):
                     # e.g. a shard was moved and moved back: nothing to change.
                     continue
 
@@ -4056,23 +4164,13 @@ class PGMappings:
         if cached is not None:
             return cached
 
-        # this is already redundancy-filtered
         previous_remaps = self._get_cluster_upmaps(pgid)
-        # this may not be redundancy-filtered
-        new_remaps = self._remaps.get(pgid, {})
+        moves = self._remaps.get(pgid, [])
 
-        if not new_remaps and not previous_remaps:
+        if not moves and not previous_remaps:
             return {}
 
-        # merge new upmaps
-        # this actually modifies the self._remaps, intentionally.
-        new_remaps = remaps_merge(new_remaps, in_place=True)
-
-        if not previous_remaps:
-            ret = new_remaps
-        else:
-            # now, let's merge new_remaps onto previous_remaps into results:
-            ret = remaps_merge(previous_remaps.copy(), new_remaps)
+        ret = remaps_merge(previous_remaps, moves)
 
         # remember in cache
         self._upmap_items[pgid] = ret
@@ -4325,7 +4423,7 @@ class PGCandidates:
             if pool_candidates and pg_pool not in pool_candidates:
                 continue
 
-            if pgid in self.cluster.pinned_pgs:
+            if osdid in self.cluster.upmap_blocked.get(pgid, ()):
                 continue
 
             self.pg_candidates.append(pgid)
@@ -4746,8 +4844,9 @@ def list_highlight(osdlist, changepos, colorcode):
 
 
 def balance(args, cluster):
-    if cluster.pinned_pgs:
-        logging.warning("%d PG(s) have a full pg_upmap; balance will not move them", len(cluster.pinned_pgs))
+    blocked = {pgid: osds for pgid, osds in cluster.upmap_blocked.items() if osds}
+    if blocked:
+        logging.warning("%d PG(s) with upmaps have shards that balance can't move", len(blocked))
 
     logging.info("running pg balancer")
 
@@ -5603,7 +5702,9 @@ def undo_remapped(args, cluster) -> None:
                 if osd_to == -1 or osd_from == -1:
                     continue
 
-                pg_mappings.apply_remap(pgid, osd_to, osd_from)
+                move_ok, msg = pg_mappings.apply_remap(pgid, osd_to, osd_from)
+                if not move_ok:
+                    logging.warning("not undoing remap: %s", msg)
 
     with open_or_stdout(args.output, "w") as outfd:
         for cmd in pg_mappings.get_upmap_items_commands():

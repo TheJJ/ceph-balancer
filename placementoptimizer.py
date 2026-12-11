@@ -2146,8 +2146,9 @@ class ClusterState:
                 if osdid in self.osds:
                     self.osds[osdid]["db_size"] = bluefs_db_size(osd_metadata)
         elif self.osdsize_method == OSDSizeMethod.CRUSH and not self.osdsize_crush_include_db:
-            logging.warning("state has no osd metadata (gathered by an older version), "
-                            "so osd sizes include separate db devices")
+            raise RuntimeError("state has no osd metadata (gathered by an older version), "
+                               "so separate db devices can't be left out of osd sizes: "
+                               "gather the state again, or pass --osdsize-crush-include-db")
 
         # estimate pg metadata sizes
         for osdid, osdpgs in osd_mappings.items():
@@ -5657,6 +5658,7 @@ def main():
         if args.mode == "osdmap":
             # so that arg doesn't have to be in the osdmap argparser...
             args.osdsize = "device"
+            args.osdsize_crush_include_db = False
 
         if args.osdsize == "device":
             osdsize_method = OSDSizeMethod.DEVICE
@@ -5668,7 +5670,7 @@ def main():
             raise RuntimeError(f"unknown osd weight method {args.osdsize!r}")
 
         state = ClusterState(args.state, osdsize_method=osdsize_method,
-                             osdsize_crush_include_db=getattr(args, 'osdsize_crush_include_db', False),
+                             osdsize_crush_include_db=args.osdsize_crush_include_db,
                              ceph_command=args.ceph_command, safe_gather=not args.unsafe_gather)
         state.preprocess()
 

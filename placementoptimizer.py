@@ -69,7 +69,12 @@ def parse_args():
                                 "device=device_size, weighted=devsize*weight, crush=crushweight*weight"
                                 "where device is the reported size of the block device,"
                                 "      weighted is the block device's size multiplied by the legacy REWEIGHT value,"
-                                "      crush is the CRUSH weight, which in rare situations varies from the block device size."))
+                                "      crush is the CRUSH weight, which in rare situations varies from the block device size. "
+                                "a separate bluestore db device is counted in the default CRUSH weight but never holds "
+                                "object data, so crush leaves it out (see --osdsize-crush-include-db)."))
+    osdsizep.add_argument('--osdsize-crush-include-db', action='store_true',
+                          help=("with --osdsize crush: count a separate db device (bluefs_db_size from "
+                                "'ceph osd metadata') as room for data, as its CRUSH weight does."))
 
     # upmap item filtering
     upmapignorep = argparse.ArgumentParser(add_help=False)
@@ -546,6 +551,23 @@ def stat_variance(iterable):
     return 1/(count-1) * diffsum
 
 
+def bluefs_db_size(osd_metadata: Dict[str, Any]) -> int:
+    """
+    size in bytes of an osd's separate bluestore db device, 0 if it has none.
+    osd_metadata is one entry of 'ceph osd metadata', where all values are strings.
+
+    >>> bluefs_db_size({"bluefs_single_shared_device": "0", "bluefs_db_size": "240051552256"})
+    240051552256
+    >>> bluefs_db_size({"bluefs_single_shared_device": "1"})
+    0
+    >>> bluefs_db_size({})
+    0
+    """
+    if osd_metadata.get("bluefs_single_shared_device") != "0":
+        return 0
+    return int(osd_metadata.get("bluefs_db_size", 0))
+
+
 class open_or_stdout:
     """
     supports '-' as filename for stdout.
@@ -829,6 +851,7 @@ class ClusterState:
 
     def __init__(self, statefile: Optional[str] = None,
                  osdsize_method: OSDSizeMethod = OSDSizeMethod.CRUSH,
+                 osdsize_crush_include_db: bool = False,
                  ceph_command: str = "ceph", safe_gather=True):
         self._ceph_command: str = ceph_command
 
@@ -836,6 +859,7 @@ class ClusterState:
         self.load(statefile, safe_gather)
 
         self.osdsize_method = osdsize_method
+        self.osdsize_crush_include_db = osdsize_crush_include_db
 
     def load(self, statefile: Optional[str], safe_gather=True):
         # use cluster state from a file
@@ -868,6 +892,7 @@ class ClusterState:
                 df_dump=jsoncall(f"{self._ceph_command} df detail --format json".split()),
                 pool_dump=jsoncall(f"{self._ceph_command} osd pool ls detail --format json".split()),
                 crush_dump=jsoncall(f"{self._ceph_command} osd crush dump --format json".split()),
+                osd_metadata=jsoncall(f"{self._ceph_command} osd metadata --format json".split()),
                 crush_class_osds=dict(),
             )
 
@@ -2133,6 +2158,17 @@ class ClusterState:
                 # TODO osd["statfs"]["data_compressed", "data_compressed_allocated", "data_compressed_original"]
             })
 
+        # size of a separate db device. the default crush weight includes it.
+        if "osd_metadata" in self.state:
+            for osd_metadata in self.state["osd_metadata"]:
+                osdid = osd_metadata["id"]
+                if osdid in self.osds:
+                    self.osds[osdid]["db_size"] = bluefs_db_size(osd_metadata)
+        elif self.osdsize_method == OSDSizeMethod.CRUSH and not self.osdsize_crush_include_db:
+            raise RuntimeError("state has no osd metadata (gathered by an older version), "
+                               "so separate db devices can't be left out of osd sizes: "
+                               "gather the state again, or pass --osdsize-crush-include-db")
+
         # estimate pg metadata sizes
         for osdid, osdpgs in osd_mappings.items():
             if osdid == -1:
@@ -2561,12 +2597,16 @@ class ClusterState:
 
     def _get_osd_crush_weighted_size(self, osdid):
         """
-        return the weighted OSD device size
+        return the weighted OSD crush size,
+        without a separate db device unless osdsize_crush_include_db is set.
         """
 
         osd = self.osds[osdid]
         size = osd['crush_weight']
         weight = osd['weight']
+
+        if not self.osdsize_crush_include_db:
+            size = max(0, size - osd.get('db_size', 0))
 
         return size * weight
 
@@ -5643,6 +5683,7 @@ def main():
         if args.mode == "osdmap":
             # so that arg doesn't have to be in the osdmap argparser...
             args.osdsize = "device"
+            args.osdsize_crush_include_db = False
 
         if args.osdsize == "device":
             osdsize_method = OSDSizeMethod.DEVICE
@@ -5653,7 +5694,9 @@ def main():
         else:
             raise RuntimeError(f"unknown osd weight method {args.osdsize!r}")
 
-        state = ClusterState(args.state, osdsize_method=osdsize_method, ceph_command=args.ceph_command, safe_gather=not args.unsafe_gather)
+        state = ClusterState(args.state, osdsize_method=osdsize_method,
+                             osdsize_crush_include_db=args.osdsize_crush_include_db,
+                             ceph_command=args.ceph_command, safe_gather=not args.unsafe_gather)
         state.preprocess()
 
         if args.mode == 'balance':

@@ -43,6 +43,7 @@ The utilized space on one OSD is the sum of all PG shards that are stored on it.
 A PG shard is the data of one of the participating OSDs in one PG.
 For replica-pools, the shard size equals `pg_size / pool_size` - one full copy.
 For EC-pools, the shard size equals `pg_size / (pool_size * k)`, k is the number of data chunks in the EC profile.
+For pools with bluestore compression, the shard size is scaled by how much space the pool's data really takes on disk.
 
 CRUSH organizes all the datacenters, racks, servers, OSDs in a tree structure: the _CRUSH topology_.
 Each subtree usually has the weight of all the OSDs below it, and PGs are now distributed evenly, weighted by the sub-tree size at each tree level.
@@ -159,10 +160,14 @@ Likely this can be optimized further.
 # to generate max 10 pg movements:
 ./placementoptimizer.py -v balance --max-pg-moves 10 | tee /tmp/balance-upmaps
 
-# -> if you're satisfied, run: $ bash /tmp/balance-upmaps
+# -> if you're satisfied, run:
+bash /tmp/balance-upmaps
 
-# but it can do more than balance!
-# there's some examples below.
+# for better balancing, disable ceph's mgr balancer, and run:
+./placementoptimizer.py -v balance --ignore-ideal-pgcounts=destination --max-pg-moves 10 | tee /tmp/balance-upmaps
+# you can even set --ignore-ideal-pgcounts=all, but this may not terminate :)
+
+# this tool can do more than balance! see some examples below.
 ./placementoptimizer.py --help
 ```
 

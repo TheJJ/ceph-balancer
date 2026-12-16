@@ -1,0 +1,90 @@
+name: image
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Syntax and shellcheck
+        run: |
+          for f in container/*.sh; do bash -n "$f"; done
+          shellcheck container/*.sh
+      - name: Unit tests
+        run: python3 -m unittest discover -s container/tests -v
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    # One image per ceph-nix track. The unsuffixed tags are the Tentacle image (what the deployed specs use); every tag
+    # also exists with the suffix -tentacle and -umbrella.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - track: tentacle
+            ceph: 20.2.5
+          - track: umbrella
+            ceph: 21.2.0
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/lhns/ceph-balancer
+          tags: |
+            type=sha,format=short,prefix=sha-,suffix=-${{ matrix.track }}
+            type=ref,event=branch,suffix=-${{ matrix.track }}
+            type=ref,event=tag,suffix=-${{ matrix.track }}
+            type=sha,format=short,prefix=sha-,enable=${{ matrix.track == 'tentacle' }}
+            type=ref,event=branch,enable=${{ matrix.track == 'tentacle' }}
+            type=ref,event=tag,enable=${{ matrix.track == 'tentacle' }}
+      - id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: container/Dockerfile
+          build-args: TRACK=${{ matrix.track }}
+          push: ${{ github.event_name != 'pull_request' }}
+          load: ${{ github.event_name == 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+      - name: Smoke test
+        run: |
+          img=ghcr.io/lhns/ceph-balancer:sha-$(echo "$GITHUB_SHA" | cut -c1-7)-${{ matrix.track }}
+          if [ "${{ github.event_name }}" != pull_request ]; then docker pull "$img"; else img=$(echo "${{ steps.meta.outputs.tags }}" | head -n 1); fi
+          docker run --rm --entrypoint ceph "$img" --version | tee /dev/stderr | grep -q 'ceph version ${{ matrix.ceph }} '
+          test "$(docker run --rm --entrypoint sh "$img" -c 'command -v ceph')" = /usr/local/bin/ceph
+          # the CLI wrapper reaches the upstream script and its mon-mgr patch point
+          docker run --rm --entrypoint python3 "$img" -c "import inspect, ceph_argparse; assert \"'mon-mgr'\" in inspect.getsource(ceph_argparse.send_command)"
+          docker run --rm --entrypoint python3 "$img" /usr/local/lib/ceph-balancer/placementoptimizer.py --help > /dev/null
+          docker run --rm --entrypoint sh "$img" -c 'jq --version && flock --version | head -n 1 && timeout --version | head -n 1'
+          # placementoptimizer.py is the file this repo pins; PYTHONHASHSEED is fixed
+          echo "bc7be31da57bed90672c37ba7e1db2f9a387a4446447a28766097fa89d2941ae  placementoptimizer.py" | sha256sum -c -
+          test "$(docker run --rm --entrypoint python3 "$img" -c 'import os; print(os.environ["PYTHONHASHSEED"])')" = 0
+          test "$(docker run --rm --entrypoint id "$img" -u)" = 41167
+          docker image inspect "$img" --format 'image size: {{.Size}} bytes'
+      - name: Summary
+        if: github.event_name != 'pull_request'
+        run: |
+          {
+            echo "Image (${{ matrix.track }}): \`ghcr.io/lhns/ceph-balancer:sha-$(echo "$GITHUB_SHA" | cut -c1-7)-${{ matrix.track }}@${{ steps.build.outputs.digest }}\`"
+            echo
+            echo "Tags: ${{ steps.meta.outputs.tags }}"
+          } | tee -a "$GITHUB_STEP_SUMMARY"

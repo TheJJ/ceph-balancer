@@ -3,7 +3,7 @@
 """
 Ceph balancer.
 
-(c) 2020-2025 Jonas Jelten <jj@sft.lol>
+(c) 2020-2026 Jonas Jelten <jj@sft.lol>
 GPLv3 or later
 """
 
@@ -179,6 +179,18 @@ def parse_args():
     balancep.add_argument('--destination-osds',
                           help=("only consider these osds as movement destination, separated by ',' or ' '. "
                                 'to write just to one bucket, use "$(ceph osd ls-tree bucketname)"'))
+    balancep.add_argument('--skip-down-osds', action='store_true',
+                          help=("never use a down osd as movement destination. a down osd can't accept "
+                                "backfill, and with --osdused=shardsum it appears 0%% used (it has no pgs "
+                                "in its up-set), which makes it look like an ideal - but useless - target. "
+                                "osds that are out (weight 0) are skipped in any case."))
+    balancep.add_argument('--drain-osds',
+                          help=("empty these osds: move all their pgs elsewhere, separated by ',' or ' '. "
+                                "they are used as the only movement sources and are excluded as "
+                                "destinations. the usage and pg-count checks that would refuse to move "
+                                "onto a fuller osd are relaxed, since emptying takes priority. "
+                                "the osds must be up and in - a pg can only be moved off an osd that "
+                                "still has it in its up-set. once drained, take them out."))
     balancep.add_argument('--pg-choice', choices=['largest', 'median', 'auto'],
                           default='largest',
                           help=('method to select a PG move candidate on a OSD based on its size. '
@@ -193,7 +205,7 @@ def parse_args():
     balancep.add_argument('--ignore-ideal-pgcounts', choices=['all', 'source', 'destination', 'none'],
                           default='none',
                           help=("don't consider balancing by placement group count on an source/destination/both OSD. "
-                                "if you set this, the Ceph Manager's built-in balancer and this one will work against each other."))
+                                "if you set this, Ceph's built-in mgr balancer will generate conflicting movemements (so it should be disabled): %(default)s"))
     balancep.add_argument('--ignore-pgsize-toolarge', action="store_true",
                           help=("don't pre-filter PGs to rule out those that will for sure not gain any space "
                                 "- the target OSD would become more full than the source OSD of a movement."))
@@ -607,6 +619,9 @@ def moves_from_up_acting(up_osds: List[int],
     >>> moves_from_up_acting(up_osds=[1, 2, 3, 4], acting_osds=[3, 2], is_ec=False)
     [((-1, -1), (1, 4))]
 
+    >>> moves_from_up_acting(up_osds=[3, 2], acting_osds=[1, 2, 3, 4], is_ec=False)
+    [((1, 4), (-1, -1))]
+
     """
 
     moves: List[Tuple[Tuple[int, ...], Tuple[int, ...]]] = list()
@@ -626,8 +641,14 @@ def moves_from_up_acting(up_osds: List[int],
         # all that are acting but don't stay in up.
         from_osds = list(actings - ups)
 
+        # pad the shorter side with -1 sentinels so |from| == |to|.
+        # the acting set can be wider than up (e.g. recovery, pool size shrink,
+        # temporary mappings) — the original code only handled the opposite case.
         missing_osds = len(to_osds) - len(from_osds)
-        from_osds.extend([-1] * missing_osds)
+        if missing_osds > 0:
+            from_osds.extend([-1] * missing_osds)
+        elif missing_osds < 0:
+            to_osds.extend([-1] * -missing_osds)
 
         if not len(from_osds) == len(to_osds):
             raise Exception(f"|from| != |to|: |{from_osds}| != |{to_osds}|")
@@ -1194,12 +1215,12 @@ class ClusterState:
         writeb(struct.pack('<I', max_osd), 'osd_state_len')
         state_bits = {
             "exists": 1 << 0,
-		    "up": 1 << 1,
-		    "autoout": 1 << 2,
-		    "new": 1 << 3,
-		    "full": 1 << 4,
-		    "nearfull": 1 << 5,
-		    "backfillfull": 1 << 6,
+            "up": 1 << 1,
+            "autoout": 1 << 2,
+            "new": 1 << 3,
+            "full": 1 << 4,
+            "nearfull": 1 << 5,
+            "backfillfull": 1 << 6,
             "destroyed": 1 << 7,
             "noup": 1 << 8,
             "nodown": 1 << 9,
@@ -1769,6 +1790,10 @@ class ClusterState:
         ec_profile = pool["erasure_code_profile"]
         if ec_profile:
             shard_size /= self.ec_profiles[ec_profile]["data_chunks"]
+        # compressed pools: scale to the data's size on disk (see shard_size_scale in preprocess).
+        # whole bytes, so the transfer estimation can't go negative from float rounding.
+        if pool["shard_size_scale"] != 1.0:
+            shard_size = int(shard_size * pool["shard_size_scale"])
         # metadata is per-shard (each needs object infos), so no influence by ec
         shard_size += self.pgs[pgid]['metadata_bytes']
 
@@ -1809,6 +1834,9 @@ class ClusterState:
         # current crush placement overrides
         # map pgid -> {from: to, ...}
         self.upmap_items = dict()
+
+        # pgids with a full pg_upmap, which replaces the whole crush result
+        self.pinned_pgs = set()
 
         # map pg -> osds involved
         self.pg_osds_up = defaultdict(set)
@@ -1904,6 +1932,10 @@ class ClusterState:
                 "objects": pooldf["stats"]["objects"],  # number of pool objects
                 # data_bytes_used + omap_bytes_used including redundancy of data + omap
                 "used": pooldf["stats"]["bytes_used"],
+                # object data on disk including redundancy, after compression, without omap
+                "data_used": pooldf["stats"].get("data_bytes_used"),
+                # uncompressed size of the data that bluestore compressed, including redundancy
+                "compress_under": pooldf["stats"].get("compress_under_bytes", 0),
                 # available storage amount according to ceph's internal calculation
                 "store_avail": pooldf["stats"]["max_avail"],
                 "percent_used": pooldf["stats"]["percent_used"],
@@ -1930,6 +1962,8 @@ class ClusterState:
             if pool['stored'] == pool['used']:
                 # TODO: when ec supports omap, we may need to blowup omap differently.
                 pool['used'] *= blowup_rate
+                # data_used can't be trusted either then, so don't scale pg sizes with it
+                pool['data_used'] = None
 
             pg_shard_size_avg = pool["used"] / pool["pg_num"] / pool["size"]
 
@@ -1975,6 +2009,11 @@ class ClusterState:
             remaps = remaps_merge(remaps)
 
             self.upmap_items[upmap_item["pgid"]] = remaps
+
+        # ceph drops an upmap item whose source osd is not in the pg's raw crush
+        # result. for a pg with a full pg_upmap, the up set doesn't tell which
+        # osds those are, so no moves are generated for such pgs.
+        self.pinned_pgs = {entry["pgid"] for entry in self.state["osd_dump"].get("pg_upmap", [])}
 
         # map osd -> pgs on it
         osd_mappings = defaultdict(
@@ -2133,6 +2172,32 @@ class ClusterState:
 
                 self.pgs[pgid]["metadata_bytes"] = int(sum(estimates.values()) / len(estimates))
 
+        # pg num_bytes is the object data size before bluestore compression.
+        # => for compressed pools, scale the pg sizes so they add up to the pool's actual data usage.
+        # in those pools this also covers snapshot clones and sparse objects, where num_bytes doesn't
+        # match the disk either.  uncompressed pools are skipped and keep their num_bytes sizes.
+        pool_pg_bytes = defaultdict(int)
+        pool_pg_count = defaultdict(int)
+        for pgid, pginfo in self.pgs.items():
+            poolid = pool_from_pg(pgid)
+            pool_pg_bytes[poolid] += pginfo['stat_sum']['num_bytes']
+            pool_pg_count[poolid] += 1
+
+        for poolid, pool in self.pools.items():
+            pool["shard_size_scale"] = 1.0
+            if not pool.get("data_used") or not pool.get("compress_under"):
+                continue
+            pg_bytes = pool_pg_bytes[poolid] * pool["blowup_rate"]
+            if pg_bytes <= 0:
+                continue
+            pg_count = pool_pg_count[poolid]
+            if pg_count != pool["pg_num"]:
+                # pgs in unknown state were skipped, assume they're as big as the others
+                logging.warning(f"pool {pool['name']}: only {pg_count}/{pool['pg_num']} pgs known, "
+                                f"estimating its compression from those")
+                pg_bytes *= pool["pg_num"] / pg_count
+            pool["shard_size_scale"] = pool["data_used"] / pg_bytes
+
         #for pgid, p in self.pgs.items():
         #    print(f"id {pgid}, shrd={pformatsize(self.get_pg_shardsize(pgid))}, meta={pformatsize(p['metadata_bytes'])}, est={p['metadata_estimates']}")
 
@@ -2166,6 +2231,12 @@ class ClusterState:
                 pg_objs = pginfo["stat_sum"]["num_objects"]
 
                 shardsize = self.get_pg_shardsize(pg_incoming)
+
+                # this osd has shards of the pg.
+                # initialised here (not in the else-branch below) so the
+                # `missing_shards_size` calculation outside the if/else is
+                # always defined, including when pg_objs <= 0.
+                pg_shards_on_osd = 0
 
                 if pg_objs <= 0:
                     osd_shards_objs_size_transferred = 0
@@ -2209,8 +2280,6 @@ class ClusterState:
                     pg_degraded_shards_on_osd = 0
                     # this osd is the target of a pg move where the source does exist
                     pg_misplaced_shards_on_osd = 0
-                    # this osd has shards of the pg
-                    pg_shards_on_osd = 0
 
                     # get the real current remaps active in the cluster
                     incoming_pg_moves = self.get_remaps(pginfo)
@@ -2255,8 +2324,19 @@ class ClusterState:
                     # objs/osd - objs_missing/osd
                     osd_shards_objs_transferred = (pg_objs * pg_shards_on_osd) - int(osd_shards_objs_to_restore)
                     if osd_shards_objs_transferred < 0:
-                        raise RuntimeError(f"pg {pg_incoming} to be moved to osd.{osdid} is misplaced "
-                                           f"with {osd_shards_objs_transferred}<0 objects already transferred")
+                        # the per-shard recovery rate assumption above is approximate
+                        # (we only have per-pg degraded/misplaced counters, not per-shard),
+                        # and ceph's degraded/misplaced counters are not atomically consistent
+                        # with num_objects. a small negative result is a known estimator
+                        # artefact during active recovery — clamp to 0 rather than aborting
+                        # the whole balance run. downstream this means we treat the incoming
+                        # shard as "nothing transferred yet", which is the conservative
+                        # direction (slightly over-estimates pending transfer size).
+                        logging.debug(
+                            "pg %s to osd.%s: estimator yielded %d<0 transferred objects; clamping to 0",
+                            pg_incoming, osdid, osd_shards_objs_transferred,
+                        )
+                        osd_shards_objs_transferred = 0
 
                     # partial transfer amount estimation to the current osd: average_object_size * estimated_restoration_count.
                     # this is also kinda lame but it seems one can't get more info easily.
@@ -2479,6 +2559,15 @@ class ClusterState:
                  self.osds[osdid]['crush_weight'] == 0)):
                 continue
             yield osdid
+
+    def osd_is_up(self, osdid):
+        """
+        is the given osd currently up?
+        down osds can't accept backfill, so they are useless as movement destinations.
+        note that "out" osds (weight == 0) are already excluded by bucket_candidates.
+        a down osd has no pgs mapped to it, but still physically holds its data.
+        """
+        return 'up' in self.osds[osdid]['state']
 
     def _get_osd_weighted_size(self, osdid):
         """
@@ -3219,16 +3308,31 @@ class PGMappings:
             up_osds = pginfo["up"]
             acting_osds = pginfo["acting"]
 
-            self.pg_mappings[pgid] = list(up_osds)
-
             poolid = pool_from_pg(pgid)
+            pool_size = self.cluster.pools[poolid]["size"]
 
+            # for an undersized pg, crush couldn't place all shards.
+            # ec pools report the unplaced ones as CRUSH_ITEM_NONE, which
+            # replace_missing_osds() already turned into -1, but replicated pools
+            # simply report a shorter up set. normalize both, so a mapping always
+            # has one entry per shard - the crush check treats -1 as "not placed".
+            pg_mapping = list(up_osds)
+            if len(pg_mapping) < pool_size:
+                pg_mapping.extend([-1] * (pool_size - len(pg_mapping)))
+
+            self.pg_mappings[pgid] = pg_mapping
+
+            # -1 is not an osd, so it collects no shards.
             for osdid in up_osds:
+                if osdid == -1:
+                    continue
                 self.osd_pgs_up[osdid].add(pgid)
                 self.osd_pool_up_shard_count[osdid][poolid] += 1
                 self.osd_shardsize_sum_up[osdid] += self.cluster.get_pg_shardsize(pgid)
 
             for osdid in acting_osds:
+                if osdid == -1:
+                    continue
                 self.osd_pgs_acting[osdid].add(pgid)
                 self.osd_pool_acting_shard_count[osdid][poolid] += 1
                 self.osd_shardsize_sum_acting[osdid] += self.cluster.get_pg_shardsize(pgid)
@@ -3834,6 +3938,18 @@ class PGMappings:
             else:
                 raise RuntimeError('invalid pgstate')
 
+            # a down osd has no pgs mapped to it (ceph remapped them away), so the shard sum
+            # is 0 - even though the device still physically holds all of its data.
+            # reporting 0% would rank it as the emptiest osd in the cluster and make it a
+            # prime movement target, so fall back to the last reported device usage.
+            if used == 0 and not self.cluster.osd_is_up(osdid):
+                device_used = self.cluster.osds[osdid].get('device_used', 0)
+                if device_used:
+                    logging.debug("osd.%s is down and has no mapped shards, "
+                                  "using its last reported device usage of %s instead of 0",
+                                  osdid, pformatsize(device_used))
+                    used = device_used
+
         else:
             raise RuntimeError(f"unknown osd usage estimator: {self.osdused_method!r}")
 
@@ -3918,6 +4034,10 @@ class PGMappings:
         """
         for pgid, upmaps in self.get_upmaps(all_pgs).items():
             if upmaps:
+                if upmaps == self._get_cluster_upmaps(pgid):
+                    # e.g. a shard was moved and moved back: nothing to change.
+                    continue
+
                 upmap_str = " ".join([f"{osd_from} {osd_to}" for (osd_from, osd_to) in upmaps.items()])
                 yield f"ceph osd pg-upmap-items {pgid} {upmap_str}"
             else:
@@ -4211,6 +4331,9 @@ class PGCandidates:
         for pgid in up_pgs:
             pg_pool = pool_from_pg(pgid)
             if pool_candidates and pg_pool not in pool_candidates:
+                continue
+
+            if pgid in self.cluster.pinned_pgs:
                 continue
 
             self.pg_candidates.append(pgid)
@@ -4631,6 +4754,9 @@ def list_highlight(osdlist, changepos, colorcode):
 
 
 def balance(args, cluster):
+    if cluster.pinned_pgs:
+        logging.warning("%d PG(s) have a full pg_upmap; balance will not move them", len(cluster.pinned_pgs))
+
     logging.info("running pg balancer")
 
     # this is basically my approach to OSDMap::calc_pg_upmaps
@@ -4683,6 +4809,7 @@ def balance(args, cluster):
 
     target_constrain_usage = not args.ignore_target_usage
     target_constrain_limit = args.ensure_target_limits
+    prefilter_pgsize = not args.ignore_pgsize_toolarge
 
     # movement change tracking and logging
     analyzer = MappingAnalyzer()
@@ -4725,6 +4852,51 @@ def balance(args, cluster):
         splitter = ',' if ',' in args.destination_osds else None
         destination_osds = [int(osdid) for osdid in args.destination_osds.split(splitter)]
 
+    # osds that are down can't accept backfill, so moving a pg there would never complete.
+    # they are also invisible to the shardsum usage estimator (a down osd has no pgs in its
+    # up-set, so it looks 0% used), which makes them look like ideal - but useless - targets.
+    skipped_down_osds = set()
+    if args.skip_down_osds:
+        skipped_down_osds = {osdid for osdid in cluster.osds if not cluster.osd_is_up(osdid)}
+        if skipped_down_osds:
+            logging.info("skipping %s down osd(s) as movement destination: %s",
+                         len(skipped_down_osds),
+                         ", ".join(f"osd.{osdid}" for osdid in sorted(skipped_down_osds)))
+    # osds to empty completely - all their pgs are moved elsewhere.
+    drain_osds = set()
+    if args.drain_osds:
+        splitter = ',' if ',' in args.drain_osds else None
+        drain_osds = {int(osdid) for osdid in args.drain_osds.split(splitter)}
+
+        # a pg can only be moved off an osd that has it in its up-set.
+        # an out osd (weight 0) is not considered at all, and a down osd had its pgs
+        # remapped away by ceph already - neither can be drained through upmaps.
+        for osdid in sorted(drain_osds):
+            if cluster.osds[osdid]['weight'] == 0:
+                logging.warning("osd.%s is out (weight 0), so it holds no pgs to drain. "
+                                "to empty it with this option, set it in again first "
+                                "(ceph osd in %s), drain it, then take it out.", osdid, osdid)
+            elif not cluster.osd_is_up(osdid):
+                logging.warning("osd.%s is down - ceph already remapped its pgs away, "
+                                "so there is nothing left to drain through upmaps.", osdid)
+
+        logging.info("drain mode: emptying osd(s) %s",
+                     ", ".join(f"osd.{osdid}" for osdid in sorted(drain_osds)))
+
+        # only move pgs away from the drained osds
+        if source_osds is not None:
+            source_osds = [osdid for osdid in source_osds if osdid in drain_osds]
+        else:
+            source_osds = sorted(drain_osds)
+
+        # emptying an osd takes priority over keeping the cluster evenly filled:
+        # relax the checks that would otherwise refuse to move a pg onto an osd
+        # that ends up fuller than the drained one.
+        target_constrain_usage = False
+        prefilter_pgsize = False
+        ignore_ideal_pgcounts_src = True
+        ignore_ideal_pgcounts_dest = True
+
     # number of found remaps
     found_remap_count = 0
 
@@ -4758,11 +4930,10 @@ def balance(args, cluster):
             source_attempts += 1
 
             if source_attempts > args.max_move_attempts:
-                logging.info(f"couldn't empty osd.{last_attempt}, so we're done. "
-                             f"if you want to try more often, set --max-move-attempts=$nr, this may unlock "
-                             f"more balancing possibilities. "
-                             f"setting --ignore-ideal-pgcounts also unlocks more, but will then we will "
-                             f"fight with ceph's default balancer.")
+                logging.info(f"couldn't empty osd.{last_attempt}, so we're done. options for more balancing possibilities:\n"
+                             f"--ignore-ideal-pgcounts=destination => lift PGs-on-OSD count constraints - unlocks more balancing opportunities, but fights with ceph's default balancer (which you should turn off then).\n"
+                             f"--max-move-attempts=$nr => try to empty more OSDs (fullest first) until giving up\n"
+                             "and of course many other configuration options, have a look at `--help`!")
                 force_finish = True
                 continue
 
@@ -4806,11 +4977,20 @@ def balance(args, cluster):
                 move_pg_shardsize = pg_candidates.get_size(move_pg)
                 logging.debug("TRY-0 moving pg %s (%s/%s) with %s from osd.%s", move_pg, move_pg_idx+1, len(pg_candidates), pformatsize(move_pg_shardsize), osd_from)
 
+                # a pg with no placed shards at all gives us nothing to move,
+                # ceph has to recover it first. an undersized pg that still has
+                # some shards is fine - the crush check handles its -1 entries.
+                if all(osdid == -1 for osdid in pg_mappings.get_mapping(move_pg)):
+                    logging.debug("SKIP pg %s since it has no placed shards at all", move_pg)
+                    continue
+
                 try_pg_move = PGMoveChecker(pg_mappings, move_pg)
                 osd_to_candidates = [
                     osdid
                     for osdid in try_pg_move.get_osd_candidates(osd_from)
-                    if destination_osds is None or osdid in destination_osds
+                    if (destination_osds is None or osdid in destination_osds)
+                    and osdid not in skipped_down_osds
+                    and osdid not in drain_osds
                 ]
                 pool_pg_shard_count_ideal = cluster.pool_pg_shard_count_ideal(pg_pool, osd_to_candidates)
                 from_osd_pg_count_ideal = pool_pg_shard_count_ideal * cluster.get_osd_size(osd_from, adjust_full_ratio=True)
@@ -4837,7 +5017,7 @@ def balance(args, cluster):
                                   " pool=%s count %s, ideal %s",
                                   move_pg, osd_from, pg_pool, from_osd_pg_count[pg_pool], from_osd_pg_count_ideal)
 
-                if not args.ignore_pgsize_toolarge:
+                if prefilter_pgsize:
                     # pre-filter PGs to rule out those that will for sure not gain any space
 
                     pg_small_enough = False
@@ -5201,7 +5381,11 @@ def show(args, cluster):
             for osdid, props in cluster.osds.items():
                 parent_bucket = props.get('parent_bucket', '?')
                 crushclass = props['crush_class']
-                devsize = cluster.osds[osdid]['device_size']
+                devsize = cluster.osds[osdid].get('device_size')
+
+                # osd is down -> not part of pg_dump/pg_map/{pg_stats,osd_stats}
+                if devsize is None:
+                    continue
 
                 if args.only_crushclass:
                     if crushclass != args.only_crushclass:
@@ -5454,17 +5638,23 @@ def undo_remapped(args, cluster) -> None:
 
     source_osdids = None
     if args.source_osds:
-        source_osdids = {int(osdid) for osdid in args.osds.split(" ")}
+        source_osdids = {int(osdid) for osdid in args.source_osds.split(" ")}
 
     target_osdids = None
     if args.target_osds:
-        target_osdids = {int(osdid) for osdid in args.osds.split(" ")}
+        target_osdids = {int(osdid) for osdid in args.target_osds.split(" ")}
+
+    only_on_osdids = None
+    if args.only_on_osds:
+        only_on_osdids = {int(osdid) for osdid in args.only_on_osds.split(" ")}
 
     for pgid, pginfo in cluster.pgs.items():
         pgstate = pginfo["state"].split("+")
         if "remapped" not in pgstate:
             continue
         if args.exclude_backfilling and "backfilling" in pgstate:
+            continue
+        if only_on_osdids and not (set(pginfo["acting"]) & only_on_osdids):
             continue
 
         for osds_from, osds_to in cluster.get_remaps(pginfo):

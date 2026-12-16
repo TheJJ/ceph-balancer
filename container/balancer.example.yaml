@@ -1,0 +1,29 @@
+# cephadm spec for the balancer: ceph orch apply -i balancer.example.yaml
+# Needs client.balancer with the caps in README.md and its keyring in /etc/ceph/ceph.client.balancer.keyring on every
+# labeled host, owner 41167, mode 0400 (the container runs as uid 41167 and /etc/ceph is mounted read-only).
+service_type: container
+service_id: balancer
+placement:
+  label: balancer          # put the label on every mgr host; the runner acts only beside the active mgr
+spec:
+  image: &image ghcr.io/lhns/ceph-balancer:sha-XXXXXXX@sha256:<digest>   # tag@digest; an update = change this line, apply
+  uid: 41167
+  gid: 41167
+  dirs:
+    - runs                 # created under the daemon dir /var/lib/ceph/<fsid>/container.balancer.<host>/, owned by uid/gid
+  volume_mounts:
+    runs: /var/lib/ceph-balancer/runs   # relative source = under the daemon dir
+  bind_mounts:
+    - [type=bind, source=/etc/ceph, destination=/etc/ceph, ro=true]
+    - [type=bind, source=/etc/hostname, destination=/run/host/hostname, ro=true]
+  envs:
+    - JJ_INTERVAL=21600
+    - JJ_MAX_PG_MOVES=500
+    - JJ_MAX_MOVE_ATTEMPTS=100
+    - JJ_MAX_PENDING=50
+extra_container_args:      # args and extra_container_args are mutually exclusive in cephadm
+  - "--memory=1g"
+  - "--cpus=1"
+  - "--pids-limit=256"
+extra_entrypoint_args:     # the image again (YAML alias): cephadm redeploys a custom container when these change,
+  - *image                 # not when only the image does; jj-runner just logs it

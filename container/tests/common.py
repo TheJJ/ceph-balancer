@@ -51,6 +51,12 @@ if os.path.exists(actions):
     for path, content in json.load(open(actions)):
         with open(path, "w", newline="\n") as f:
             f.write(content)
+epoch = os.path.join(d, "epoch_failures")  # number of attempts that fail like a safe gather
+if os.path.exists(epoch) and int(open(epoch).read()) > 0:
+    n = int(open(epoch).read())
+    open(epoch, "w").write(str(n - 1))
+    sys.stderr.write("RuntimeError: Cluster osdmap epoch changed during information gathering (e.g. a pg)\n")
+    sys.exit(1)
 sys.stderr.write("stub log line 1\nstub log line 2\n")
 out = os.path.join(d, "stub_out.txt")
 if os.path.exists(out):

@@ -105,8 +105,16 @@ cmd+=(python3 "$JJ_SCRIPT" -v balance --max-pg-moves "$JJ_MAX_PG_MOVES" --max-mo
 read -ra extra <<< "$JJ_EXTRA_ARGS"
 cmd+=("${extra[@]}")
 log "balancing, output in $base.upmaps and $base.log"
-rc=0
-"${cmd[@]}" > "$base.upmaps" 2> "$base.log" || rc=$?
+# While PGs move the osdmap changes constantly and the gathering of a consistent state ("safe gather") can fail with
+# this error. A new attempt gathers again; the script never runs unsafe. Any other failure ends the cycle.
+epoch_err='Cluster osdmap epoch changed during information gathering'
+for attempt in 1 2 3 4 5; do
+  rc=0
+  "${cmd[@]}" > "$base.upmaps" 2> "$base.log" || rc=$?
+  { [ "$rc" -ne 0 ] && grep -q "$epoch_err" "$base.log" && [ "$attempt" -lt 5 ]; } || break
+  log "attempt $attempt: the osdmap changed while gathering the cluster state, trying again in 20 s"
+  sleep 20
+done
 [ ! -s "$base.time" ] || log "$(tail -n 1 "$base.time")"
 if [ "$rc" -ne 0 ]; then
   [ "$rc" -ne 124 ] || log "the balancer ran into the timeout of $JJ_BALANCE_TIMEOUT s"

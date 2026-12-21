@@ -187,6 +187,38 @@ class Cycle(Base):
         self.assertIn("stub log line 2", p.stdout)
         self.assertEqual(self.writes(), [])
 
+    def fake_sleep(self):
+        self.write(self.bin + "/sleep", '#!/bin/sh\necho "$@" >> "$FAKE_CEPH_DIR/sleeps.log"\n', executable=True)
+
+    def test_epoch_change_while_gathering_is_retried(self):
+        self.set_mode("apply")
+        self.fake_sleep()
+        self.write(self.fake + "/epoch_failures", "2")
+        p = self.cycle()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.read(self.fake + "/sleeps.log").split(), ["20", "20"])
+        self.assertEqual(p.stdout.count("the osdmap changed while gathering"), 2)
+        self.assertEqual(len(self.writes()), 3)
+        self.assertNotIn("--unsafe-gather", self.read(self.fake + "/argv.json"))
+
+    def test_epoch_change_gives_up_after_five_attempts(self):
+        self.set_mode("apply")
+        self.fake_sleep()
+        self.write(self.fake + "/epoch_failures", "9")
+        p = self.cycle()
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(self.read(self.fake + "/sleeps.log").split(), ["20"] * 4)
+        self.assertIn("balancer failed (exit 1)", p.stdout)
+        self.assertEqual(self.read(self.fake + "/epoch_failures"), "4")
+        self.assertEqual(self.writes(), [])
+
+    def test_other_failures_are_not_retried(self):
+        self.set_mode("apply")
+        self.fake_sleep()
+        self.write(self.fake + "/stub_rc", "3")
+        self.cycle()
+        self.assertEqual(self.read(self.fake + "/sleeps.log"), "")
+
     def test_invalid_settings_fail(self):
         for var, value in (("JJ_MAX_PG_MOVES", "0"), ("JJ_MAX_MOVE_ATTEMPTS", "x"), ("JJ_MAX_PENDING", "-1"),
                            ("JJ_BALANCE_TIMEOUT", "x"), ("JJ_LEADER", "maybe")):

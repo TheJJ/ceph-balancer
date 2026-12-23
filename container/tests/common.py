@@ -23,6 +23,7 @@ case "$args" in
     if [ -f "$d/key.error" ] && [ "${args#config-key get }" = "lhns/ceph-balancer/mode" ]; then
       echo "Error EIO: " >&2; exit 5
     fi
+    if [ -f "$f.rc" ]; then echo "Error: " >&2; exit "$(cat "$f.rc")"; fi  # a read failing with this exit code
     if [ -f "$f" ]; then cat "$f"; else echo "Error ENOENT: " >&2; exit 2; fi ;;
   "pg stat -f json") cat "$d/pg_stat.json" ;;
   "osd tree down -f json") cat "$d/tree_down.json" ;;

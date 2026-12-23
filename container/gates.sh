@@ -11,7 +11,10 @@ skip() { echo "skipped: $1"; exit 0; }
 # The move waits for all PGs to be clean and pins cluster-wide; upmaps added meanwhile would be undone by its pin.
 keys=$(ceph config-key ls | jq -r '.[] | select(startswith("osd-disk/move/"))')
 for key in $keys; do
-  t=$(ceph config-key get "$key" 2> /dev/null) || continue  # removed since the listing
+  rc=0
+  t=$(ceph config-key get "$key" 2> /dev/null) || rc=$?
+  [ "$rc" -ne 2 ] || continue  # ENOENT: removed since the listing
+  [ "$rc" -eq 0 ] || { echo "cannot read config-key $key (ceph exit $rc)" >&2; exit 1; }
   p=$(jq -r '.pause.balance // false' <<< "$t" 2> /dev/null) || p=true  # an unreadable ticket: stay out of the way
   [ "$p" != true ] || skip "osd-disk move in progress ($key, phase $(jq -r '.phase? // "?"' <<< "$t" 2> /dev/null || echo '?'))"
 done

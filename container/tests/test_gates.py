@@ -65,6 +65,20 @@ class Gates(Base):
         done = json.dumps({"pause": {"balance": False}})
         self.assertEqual(self.gate(canned(keys=[key], tickets={key: done})), ["ok"])
 
+    def test_ticket_removed_since_the_listing_is_ignored(self):
+        # ENOENT (exit 2): the move ended between the listing and the read
+        self.assertEqual(self.gate(canned(keys=["osd-disk/move/osd.12"])), ["ok"])
+
+    def test_ticket_read_failure_fails_the_gates(self):
+        key = "osd-disk/move/osd.12"
+        for rc in (1, 110):
+            self.load(canned(keys=[key]))
+            self.write(self.fake + "/key.osd-disk_move_osd.12.rc", str(rc))
+            p = self.run_bash([GATES], self.env())
+            self.assertNotEqual(p.returncode, 0, p.stdout)
+            self.assertIn(key, p.stderr)
+            self.assertNotIn("ok", p.stdout)
+
     def test_pending_limit_and_degraded(self):
         moving = {"pg_summary": {"num_pg_by_state": [{"name": "active+clean", "num": 90},
                                                      {"name": "active+remapped+backfilling", "num": 10}]}}
